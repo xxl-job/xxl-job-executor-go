@@ -162,7 +162,9 @@ func (e *executor) runTask(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	cxt := context.Background()
-	task := e.regList.Get(param.ExecutorHandler)
+	// 同一 Handler 可被多个 Job 并发调用，只复用注册时包装好的执行函数。
+	registered := e.regList.Get(param.ExecutorHandler)
+	task := &Task{fn: registered.fn}
 	if param.ExecutorTimeout > 0 {
 		task.Ext, task.Cancel = context.WithTimeout(cxt, time.Duration(param.ExecutorTimeout)*time.Second)
 	} else {
@@ -320,7 +322,15 @@ func (e *executor) registryRemove() {
 
 // 回调任务列表
 func (e *executor) callback(task *Task, code int64, msg string) {
-	e.runList.Del(Int64ToStr(task.Id))
+	// 覆盖执行或终止后重跑时，旧回调不能移除新实例的运行标记。
+	// 与 runTask、killTask 共用锁，比较和删除之间不允许替换实例。
+	key := Int64ToStr(task.Id)
+	e.mu.Lock()
+	if e.runList.Get(key) == task {
+		e.runList.Del(key)
+	}
+	e.mu.Unlock()
+
 	res, err := e.post("/api/callback", string(returnCall(task.Param, code, msg)))
 	if err != nil {
 		e.log.Error("callback err : ", err.Error())
